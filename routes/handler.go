@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -24,11 +26,17 @@ import (
 const (
 	maxPasswordLength = 60
 	maxCustomLength   = 60
+	maxTrackedIPs     = 10000
 )
 
 var (
 	validCustomURI *regexp.Regexp
 	indexTemplate  *template.Template
+	reservedCustom = map[string]bool{
+		"key_nums": true,
+		"visited":  true,
+		"debug":    true,
+	}
 )
 
 func init() {
@@ -43,7 +51,38 @@ func init() {
 		panic(err)
 	}
 	indexTemplate = a.Template()
+}
 
+type ipRateLimiter struct {
+	mu      sync.Mutex
+	limit   int64
+	buckets map[string]tokenbucket.Bucket
+}
+
+func newIPRateLimiter(limit int64) *ipRateLimiter {
+	if limit <= 0 {
+		limit = 10
+	}
+	return &ipRateLimiter{
+		limit:   limit,
+		buckets: make(map[string]tokenbucket.Bucket),
+	}
+}
+
+func (rl *ipRateLimiter) allow(ip string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	if len(rl.buckets) >= maxTrackedIPs {
+		// Prevent unbounded memory growth from IP churn.
+		rl.buckets = make(map[string]tokenbucket.Bucket)
+	}
+	tb, ok := rl.buckets[ip]
+	if !ok {
+		tb = tokenbucket.New(rl.limit, time.Second)
+		rl.buckets[ip] = tb
+	}
+	return tb.TakeOne()
 }
 
 type server struct {
@@ -53,10 +92,11 @@ type server struct {
 
 	handler    s.Shortener
 	assetFiles map[string]bool
+	assetNames map[string]bool
 	filter     filter.Filter
 
 	host string
-	tb   map[string]tokenbucket.Bucket
+	rl   *ipRateLimiter
 }
 
 func newServer(conf config.SrvConfig,
@@ -68,29 +108,33 @@ func newServer(conf config.SrvConfig,
 	}
 
 	srv := server{
-		domain:     conf.Domain,
-		host:       u.Host,
+		domain:     strings.TrimRight(conf.Domain, "/"),
+		host:       strings.TrimRight(strings.ToLower(u.Hostname()), "."),
 		handler:    shortener,
 		gaID:       conf.GAID,
 		limit:      conf.Limit,
 		assetFiles: make(map[string]bool),
-		tb:         make(map[string]tokenbucket.Bucket, 0),
+		assetNames: make(map[string]bool),
+		rl:         newIPRateLimiter(conf.Limit),
 		filter:     filter,
 	}
 	for _, a := range asset.List() {
-		srv.assetFiles[a.Name()] = true
+		name := a.Name()
+		srv.assetFiles[name] = true
+		trimmed := strings.TrimPrefix(strings.ToLower(name), "/")
+		if trimmed != "" {
+			srv.assetNames[trimmed] = true
+		}
 	}
 
 	return srv
 }
 
 func (s *server) handleIndex() gin.HandlerFunc {
-	curlUA := regexp.MustCompile("curl*")
-
 	return func(c *gin.Context) {
-		if matched := curlUA.MatchString(c.Request.UserAgent()); matched {
+		if strings.Contains(strings.ToLower(c.Request.UserAgent()), "curl") {
 			// query from curl
-			c.String(200, fmt.Sprintf("curl %s -d \"%s\"",
+			c.String(200, fmt.Sprintf("curl %s -d \"%s\"\n",
 				s.domain, "http://longlonglong.com/long/long/long?a=1&b=2"))
 		} else {
 			shortened, requests := s.handler.Status()
@@ -115,7 +159,7 @@ func (s *server) restoreShortLink() gin.HandlerFunc {
 			c.String(404, "not found")
 			return
 		}
-		if s.assetFiles[c.Request.RequestURI] {
+		if s.assetFiles["/"+code] {
 			asset.Handler(c.Writer, c.Request)
 			return
 		}
@@ -135,46 +179,40 @@ func (s *server) restoreShortLink() gin.HandlerFunc {
 			return
 		}
 
-		if err := s.invalidURL(shortURL.Original); err != nil {
+		// Use static validation on read path so redirects don't hang on live outbound HEAD requests.
+		if err := s.invalidURL(shortURL.Original, false); err != nil {
 			c.String(http.StatusBadRequest, err.Error())
 		} else {
-			c.Redirect(http.StatusPermanentRedirect, shortURL.Original)
+			c.Redirect(http.StatusFound, shortURL.Original)
 		}
 	}
 }
 
 func (s *server) shortenURL() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// rate limit
-		IP := c.ClientIP()
-		if tb, ok := s.tb[IP]; !ok {
-			s.tb[IP] = tokenbucket.New(s.limit, time.Second)
-		} else {
-			if !tb.TakeOne() {
-				badRequest(c, fmt.Errorf("rate exceeded"))
-				return
-			}
+		// thread-safe per-IP rate limit
+		if !s.rl.allow(c.ClientIP()) {
+			badRequest(c, fmt.Errorf("rate exceeded"))
+			return
 		}
 
-		buf := urlBufferPool.Get().([]byte)
-		defer urlBufferPool.Put(buf)
-		n, err := c.Request.Body.Read(buf)
-		if err != io.EOF && err != nil {
+		bs, err := io.ReadAll(io.LimitReader(c.Request.Body, _MaxURLLength+1))
+		if err != nil {
 			badRequest(c, err)
 			return
 		}
-		if n > _MaxURLLength {
+		if len(bs) > _MaxURLLength {
 			badRequest(c, types.ErrURLTooLong)
 			return
 		}
 
-		longURL := fmt.Sprintf("%s", buf[:n])
-		if err := s.invalidURL(longURL); err != nil {
+		longURL := strings.TrimSpace(string(bs))
+		if err := s.invalidURL(longURL, true); err != nil {
 			badRequest(c, err)
 			return
 		}
 
-		opts, err := generateOptions(c.Request.Header)
+		opts, err := s.generateOptions(c.Request.Header)
 		if err != nil {
 			badRequest(c, err)
 			return
@@ -193,15 +231,15 @@ func badRequest(c *gin.Context, err error) {
 	c.String(http.StatusBadRequest, fmt.Sprintln(err.Error()))
 }
 
-func generateOptions(h http.Header) (*types.ShortOptions, error) {
+func (s *server) generateOptions(h http.Header) (*types.ShortOptions, error) {
 	var (
 		duration time.Duration = -1
 		err      error
 	)
 
-	customURI := h.Get("CUSTOM")
+	customURI := strings.TrimSpace(h.Get("CUSTOM"))
 	passWord := h.Get("PASS")
-	ttl := h.Get("TTL")
+	ttl := strings.TrimSpace(h.Get("TTL"))
 	if ttl != "" {
 		duration, err = time.ParseDuration(ttl)
 		if err != nil {
@@ -223,8 +261,10 @@ func generateOptions(h http.Header) (*types.ShortOptions, error) {
 			return nil, fmt.Errorf("invalid custom URI, must match %s",
 				validCustomURI.String())
 		}
-		// TODO: return error when the short
-		// URL is the same as some assset files' name
+		lowerCustom := strings.ToLower(customURI)
+		if s.assetNames[lowerCustom] || reservedCustom[lowerCustom] {
+			return nil, fmt.Errorf("custom URI %q is reserved", customURI)
+		}
 	}
 
 	return &types.ShortOptions{
@@ -234,13 +274,17 @@ func generateOptions(h http.Header) (*types.ShortOptions, error) {
 	}, nil
 }
 
-func (s *server) invalidURL(URL string) error {
+func (s *server) invalidURL(URL string, checkRedirect bool) error {
+	if URL == "" {
+		return types.ErrScheme
+	}
 	u, err := url.Parse(URL)
 	if err != nil {
 		return err
 	}
 
-	if u.Hostname() == s.host {
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if host == s.host {
 		return types.ErrSameHost
 	}
 	switch u.Scheme {
@@ -249,5 +293,8 @@ func (s *server) invalidURL(URL string) error {
 		return types.ErrScheme
 	}
 
-	return s.filter.OK(u)
+	if checkRedirect {
+		return s.filter.OK(u)
+	}
+	return s.filter.CheckStatic(u)
 }

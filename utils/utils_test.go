@@ -14,8 +14,10 @@ func TestMD5(t *testing.T) {
 }
 
 func TestCalHash(t *testing.T) {
-	c := CalHash(65)
-	t.Log(c)
+	for _, n := range []int64{0, 1, 61, 62, 65, 99, 123456, 9876543} {
+		c := CalHash(n)
+		assert.Equal(t, int(n), decode(c))
+	}
 }
 
 func TestXXHash(t *testing.T) {

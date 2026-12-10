@@ -15,7 +15,7 @@ but under **YOUR** control.
 ```sh
 docker run --name yasuser -dti \
     -p 8084:8084 \
-    -e YASUSER_SHORTENER_STORE_DBPATH=/data/yasuser.db \
+    -e YASUSER_STORE_DBPATH=/data/yasuser.db \
     -e YASUSER_SERVER_DOMAIN=http://localhost:8084 \
     -v `pwd`:/data \
     wrfly/yasuser
