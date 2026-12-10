@@ -1,0 +1,57 @@
+name = "yasuser"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# 1. 创建 D1 数据库:
+#    npx wrangler d1 create yasuser-db
+# 2. 将输出的 database_id 填到下方，并执行迁移:
+#    npx wrangler d1 migrations apply yasuser-db --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "yasuser-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# 绑定自定义域名 (可选，也可以在 Cloudflare Dashboard 中绑定)
+# routes = [
+#   { pattern = "u.kfd.me", custom_domain = true }
+# ]
+
+[vars]
+# 对外展示的短链域名 (末尾不带斜杠)
+DOMAIN = "https://u.kfd.me"
+
+# 跳转前等待秒数 (设为 "0" 则关闭中转页，直接 302 跳转)
+REDIRECT_DELAY_SECONDS = "3"
+
+# curl 等 CLI 客户端是否也走中转页 ("false" 表示 CLI 直接 302 跳转，保持与原版 yasuser 兼容)
+INTERSTITIAL_FOR_CLI = "false"
+
+# 是否异步记录访问次数到 D1 ("true" 开启；若日访问量逼近免费版 10 万写额度，改为 "false")
+TRACK_VISITS = "true"
+
+# 是否启用 3xx 重定向目标拦截 (缩短时发起 HEAD 检测，默认开启)
+ENABLE_REDIRECT_CHECK = "true"
+
+# Google Analytics 4 衡量 ID，例如 "G-XXXXXXXXXX" (留空不加载)
+GA_ID = ""
+
+# ================= Monetag 配置 =================
+# 1. 站点验证 meta 标签的 content 值 (对应 <meta name="monetag" content="...">)
+MONETAG_META_CONTENT = ""
+
+# 2. 中转广告页注入的 Monetag 广告标签 (直接粘贴后台生成的 <script ...></script>，支持 MultiTag / Vignette / In-Page Push / OnClick)
+#    注意：敏感配置或大段脚本也可通过 `npx wrangler secret put MONETAG_AD_SCRIPT` 注入
+MONETAG_AD_SCRIPT = ""
+
+# 3. (可选) 首页注入的 Monetag 广告标签 (默认留空，仅在中转页展示广告)
+MONETAG_INDEX_SCRIPT = ""
+
+# 4. (可选) Monetag Service Worker (/sw.js) 文件内容，用于 Push 通知或文件方式验证站点
+MONETAG_SW_JS = ""
+
+# ================= 过滤规则 (逗号分隔) =================
+DOMAIN_WHITELIST = "kfd.me"
+DOMAIN_BLACKLIST = ""
+KEYWORD_WHITELIST = "yasuser"
+KEYWORD_BLACKLIST = ""
