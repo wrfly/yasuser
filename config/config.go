@@ -56,6 +56,7 @@ func (c *Config) Parse(filePath string) {
 	if err != nil {
 		logrus.Fatal(utils.AddLineNum(err))
 	}
+	defer f.Close()
 
 	bs, err := ioutil.ReadAll(f)
 	if err != nil {

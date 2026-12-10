@@ -5,7 +5,7 @@
 *Short* or *Restore* your URL, like <https://git.io/> or <https://goo.gl/>
 but under **YOUR** control.
 
-[![Master Build Status](https://travis-ci.org/wrfly/yasuser.svg?branch=master)](https://travis-ci.org/wrfly/yasuser)
+[![CI](https://github.com/wrfly/yasuser/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/wrfly/yasuser/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/wrfly/yasuser)](https://goreportcard.com/report/github.com/wrfly/yasuser)
 [![license](https://img.shields.io/github/license/wrfly/yasuser.svg)](https://github.com/wrfly/yasuser/blob/master/LICENSE)
 [![Docker Pulls](https://img.shields.io/docker/pulls/wrfly/yasuser.svg)](https://hub.docker.com/r/wrfly/yasuser/)
@@ -15,7 +15,7 @@ but under **YOUR** control.
 ```sh
 docker run --name yasuser -dti \
     -p 8084:8084 \
-    -e YASUSER_SHORTENER_STORE_DBPATH=/data/yasuser.db \
+    -e YASUSER_STORE_DBPATH=/data/yasuser.db \
     -e YASUSER_SERVER_DOMAIN=http://localhost:8084 \
     -v `pwd`:/data \
     wrfly/yasuser

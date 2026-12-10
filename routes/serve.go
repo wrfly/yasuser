@@ -3,11 +3,12 @@ package routes
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/pprof"
 	"os"
 	"os/signal"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,21 +21,16 @@ import (
 
 const _MaxURLLength = 1 << 11
 
-var urlBufferPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, _MaxURLLength+1)
-	},
-}
-
 // Serve routes
 func Serve(conf config.SrvConfig,
 	shortener s.Shortener, filter filter.Filter) error {
-	sigChan := make(chan os.Signal)
-	signal.Notify(sigChan, os.Interrupt, os.Kill)
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	srv := newServer(conf, shortener, filter)
 
 	e := gin.New()
+	e.Use(gin.Recovery())
 
 	e.GET("/", srv.handleIndex())
 	e.POST("/", srv.shortenURL())
@@ -51,11 +47,12 @@ func Serve(conf config.SrvConfig,
 	}
 
 	httpServer := http.Server{
-		Addr:    fmt.Sprintf(":%d", conf.Port),
-		Handler: e,
+		Addr:              fmt.Sprintf(":%d", conf.Port),
+		Handler:           e,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	go func() {
 		errChan <- httpServer.ListenAndServe()
 	}()
@@ -64,13 +61,21 @@ func Serve(conf config.SrvConfig,
 
 	select {
 	case <-sigChan:
-		logrus.Info("Shuting down the server")
+		logrus.Info("Shutting down the server")
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 		defer cancel()
 		err := httpServer.Shutdown(ctx)
+		if closer, ok := shortener.(io.Closer); ok {
+			if cerr := closer.Close(); cerr != nil {
+				logrus.Errorf("close shortener error: %v", cerr)
+			}
+		}
 		logrus.Info("Server shutdown")
 		return err
 	case err := <-errChan:
+		if closer, ok := shortener.(io.Closer); ok {
+			_ = closer.Close()
+		}
 		return err
 	}
 }

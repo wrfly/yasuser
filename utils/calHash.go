@@ -50,8 +50,9 @@ func encode(number int64) []byte {
 func decode(str string) int {
 	str = strings.TrimSpace(str)
 	result := 0
+	n := len(str)
 	for index, char := range []byte(str) {
-		result += edoc[string(char)] * int(math.Pow(codeLenth, float64(index)))
+		result += edoc[string(char)] * int(math.Pow(codeLenth, float64(n-1-index)))
 	}
 	return result
 }
