@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/gob"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/boltdb/bolt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/wrfly/yasuser/config"
@@ -130,4 +132,58 @@ func TestWriteD1SQLRespectsStatementByteLimit(t *testing.T) {
 	for _, stmt := range strings.Split(buf.String(), ";\n") {
 		assert.LessOrEqual(t, len(stmt), 70*1024, "SQL statement exceeded safe D1 byte limit")
 	}
+}
+
+func TestMigrateLegacyGobOriPassFromBoltDB(t *testing.T) {
+	type legacyV016URL struct {
+		Ori    string
+		Pass   string
+		Short  string
+		Hash   string
+		Expire *time.Time
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	bdb, err := bolt.Open(dbPath, 0600, nil)
+	require.NoError(t, err)
+
+	oldRec := legacyV016URL{
+		Ori:   "https://kfd.me/from-2019",
+		Pass:  "p1",
+		Short: "1C",
+		Hash:  utils.HashURL("https://kfd.me/from-2019", &types.ShortOptions{Pass: "p1"}),
+	}
+	var raw bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&raw).Encode(&oldRec))
+
+	require.NoError(t, bdb.Update(func(tx *bolt.Tx) error {
+		lb, err := tx.CreateBucketIfNotExists([]byte("l"))
+		if err != nil {
+			return err
+		}
+		sb, err := tx.CreateBucketIfNotExists([]byte("s"))
+		if err != nil {
+			return err
+		}
+		if err := lb.Put([]byte("1C"), raw.Bytes()); err != nil {
+			return err
+		}
+		return sb.Put([]byte(oldRec.Hash), raw.Bytes())
+	}))
+	require.NoError(t, bdb.Close())
+
+	res, err := readBoltDB(dbPath)
+	require.NoError(t, err)
+	require.Len(t, res.URLs, 1)
+	assert.Equal(t, "1C", res.URLs[0].Short)
+	assert.Equal(t, "https://kfd.me/from-2019", res.URLs[0].Original)
+	assert.Equal(t, "p1", res.URLs[0].Password)
+
+	var sqlBuf bytes.Buffer
+	exported, skipped, warnings, err := writeD1SQL(&sqlBuf, res, true, 50, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, 1, exported)
+	assert.Equal(t, 0, skipped)
+	assert.Equal(t, 0, warnings)
+	assert.Contains(t, sqlBuf.String(), "https://kfd.me/from-2019")
 }
