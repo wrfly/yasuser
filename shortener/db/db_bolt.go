@@ -198,7 +198,15 @@ func (b *boltDB) get(bkName, key string) (*types.URL, error) {
 		if len(v) == 0 {
 			return types.ErrNotFound
 		}
-		u.Decode(v)
+		if err := u.DecodeBytes(v); err != nil {
+			return types.ErrNotFound
+		}
+		if u.Short == "" {
+			u.Short = key
+		}
+		if u.Original == "" {
+			return types.ErrNotFound
+		}
 		return nil
 	})
 	logrus.Debugf("bolt get [%s]: %s=%v", bkName, key, u)

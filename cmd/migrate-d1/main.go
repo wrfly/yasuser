@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/gob"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -83,7 +81,7 @@ func main() {
 
 func decodeURL(raw []byte) (*types.URL, error) {
 	u := new(types.URL)
-	if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(u); err != nil {
+	if err := u.DecodeBytes(raw); err != nil {
 		return nil, err
 	}
 	return u, nil
