@@ -29,7 +29,7 @@ var urlBufferPool = sync.Pool{
 // Serve routes
 func Serve(conf config.SrvConfig,
 	shortener s.Shortener, filter filter.Filter) error {
-	sigChan := make(chan os.Signal)
+	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, os.Kill)
 
 	srv := newServer(conf, shortener, filter)
