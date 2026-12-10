@@ -9,6 +9,16 @@ export function escapeHtml(str: string): string {
     .replace(/'/g, "&#39;");
 }
 
+function sanitizeCssUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    return u.toString().replace(/['"\\()]/g, "");
+  } catch {
+    return "";
+  }
+}
+
 function renderGaSnippet(gaId?: string): string {
   const id = (gaId ?? "").trim();
   if (!id) return "";
@@ -40,7 +50,7 @@ export interface IndexPageParams {
 
 export function renderIndexPage(p: IndexPageParams): string {
   const safeDomain = escapeHtml(p.domain);
-  const safeBg = p.bgLink ? escapeHtml(p.bgLink) : "";
+  const safeBg = p.bgLink ? sanitizeCssUrl(p.bgLink) : "";
   const bgStyle = safeBg
     ? `background: linear-gradient(rgba(10,14,22,.58), rgba(10,14,22,.68)), url('${safeBg}') no-repeat center center fixed; background-size: cover;`
     : `background: radial-gradient(circle at top, #1e293b, #0f172a 70%);`;
@@ -54,17 +64,19 @@ export function renderIndexPage(p: IndexPageParams): string {
   <title>Yasuser - URL Shortener</title>
   ${renderMonetagMeta(p.monetagMeta)}
   ${renderGaSnippet(p.gaId)}
-  ${p.monetagIndexScript ?? ""}
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html {
       margin: 0;
       min-height: 100%;
+      background: #0f172a;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       color: #f8fafc;
       ${bgStyle}
-    }
-    body {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -263,6 +275,7 @@ curl ${safeDomain} \\
       });
     })();
   </script>
+  ${p.monetagIndexScript ?? ""}
 </body>
 </html>`;
 }
@@ -298,22 +311,24 @@ export function renderInterstitialPage(p: InterstitialPageParams): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-family='monospace' fill='%2384cc16'%3EY%3C/text%3E%3C/svg%3E" />
   <meta name="robots" content="noindex, nofollow" />
-  <meta name="referrer" content="no-referrer" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>正在跳转 - Yasuser</title>
   <noscript><meta http-equiv="refresh" content="${delay};url=${safeTargetAttr}" /></noscript>
   ${renderMonetagMeta(p.monetagMeta)}
   ${renderGaSnippet(p.gaId)}
-  ${p.monetagAdScript ?? ""}
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html {
       margin: 0;
       min-height: 100%;
+      background: #0f172a;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: radial-gradient(circle at top, #1e293b, #0f172a 75%);
       color: #f8fafc;
-    }
-    body {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -435,8 +450,11 @@ export function renderInterstitialPage(p: InterstitialPageParams): string {
         barEl.style.width = pct + '%';
       }
 
+      void barEl.offsetWidth;
       requestAnimationFrame(function () {
-        updateProgress(1);
+        requestAnimationFrame(function () {
+          updateProgress(1);
+        });
       });
 
       var timer = setInterval(function () {
@@ -455,6 +473,7 @@ export function renderInterstitialPage(p: InterstitialPageParams): string {
       }, 1000);
     })();
   </script>
+  ${p.monetagAdScript ?? ""}
 </body>
 </html>`;
 }

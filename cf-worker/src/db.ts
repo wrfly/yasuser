@@ -20,11 +20,7 @@ export class D1Shortener {
           }
           throw new HttpError(400, "custom URL already exist");
         }
-        // Expired custom link can be reclaimed safely.
-        await this.db
-          .prepare("DELETE FROM urls WHERE id = ? AND expire_at IS NOT NULL AND expire_at <= ?")
-          .bind(existingCustom.id, nowMs)
-          .run();
+        await this.deleteExpiredById(existingCustom.id, nowMs);
       }
     }
 
@@ -35,43 +31,56 @@ export class D1Shortener {
         return existingByHash;
       }
       if (isExpired(existingByHash, nowMs)) {
-        await this.db
-          .prepare("DELETE FROM urls WHERE id = ? AND expire_at IS NOT NULL AND expire_at <= ?")
-          .bind(existingByHash.id, nowMs)
-          .run();
+        await this.deleteExpiredById(existingByHash.id, nowMs);
       }
     }
 
-    // 3. Insert custom short URL atomically.
+    // 3. Insert custom short URL atomically (retry once if racing with an expired row).
     if (opts.custom) {
-      try {
-        const inserted = await this.db
-          .prepare(
-            `INSERT INTO urls (short, hash, original, is_custom, expire_at, created_at)
-             VALUES (?, ?, ?, 1, ?, ?)
-             RETURNING id, short, hash, original, is_custom, expire_at, created_at`,
-          )
-          .bind(opts.custom, hash, longURL, expireAt, nowMs)
-          .first<URLRecord>();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const inserted = await this.db
+            .prepare(
+              `INSERT INTO urls (short, hash, original, is_custom, expire_at, created_at)
+               VALUES (?, ?, ?, 1, ?, ?)
+               RETURNING id, short, hash, original, is_custom, expire_at, created_at`,
+            )
+            .bind(opts.custom, hash, longURL, expireAt, nowMs)
+            .first<URLRecord>();
 
-        if (inserted) return inserted;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("UNIQUE")) {
-          // Concurrent insert race: check if same URL won or another URL claimed the custom code.
-          const raced = await this.findByShort(opts.custom);
-          if (raced && !isExpired(raced, nowMs)) {
-            if (raced.original === longURL && raced.hash === hash) {
-              return raced;
-            }
-            throw new HttpError(400, "custom URL already exist");
+          if (!inserted) {
+            throw new HttpError(500, "failed to store custom short URL");
           }
+          await this.adjustShortened(1);
+          return inserted;
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("UNIQUE")) {
+            const racedByShort = await this.findByShort(opts.custom);
+            if (racedByShort) {
+              if (!isExpired(racedByShort, nowMs)) {
+                if (racedByShort.original === longURL && racedByShort.hash === hash) {
+                  return racedByShort;
+                }
+                throw new HttpError(400, "custom URL already exist");
+              }
+              await this.deleteExpiredById(racedByShort.id, nowMs);
+              continue;
+            }
+            const racedByHash = await this.findByHash(hash);
+            if (racedByHash && isExpired(racedByHash, nowMs)) {
+              await this.deleteExpiredById(racedByHash.id, nowMs);
+              continue;
+            }
+          }
+          throw err;
         }
-        throw err;
       }
+      throw new HttpError(400, "custom URL already exist");
     }
 
-    // 4. Generate obfuscated Base62 code from atomic D1 sequence, retrying if a custom code occupies it.
+    // 4. Generate obfuscated Base62 code from atomic D1 sequence, retrying on short collision or expired hash race.
     for (let attempt = 0; attempt < MAX_COLLISION_RETRIES; attempt++) {
       const seq = await this.nextSeq();
       const short = encodeSeq(seq);
@@ -85,14 +94,23 @@ export class D1Shortener {
           .bind(short, hash, longURL, expireAt, nowMs)
           .first<URLRecord>();
 
-        if (inserted) return inserted;
+        if (!inserted) {
+          throw new HttpError(500, "failed to store short URL");
+        }
+        await this.adjustShortened(1);
+        return inserted;
       } catch (err) {
+        if (err instanceof HttpError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("UNIQUE")) {
-          // Could be concurrent duplicate hash insert OR collision with an existing custom short code.
           const racedByHash = await this.findByHash(hash);
-          if (racedByHash && !isExpired(racedByHash, nowMs) && racedByHash.original === longURL) {
-            return racedByHash;
+          if (racedByHash) {
+            if (!isExpired(racedByHash, nowMs) && racedByHash.original === longURL) {
+              return racedByHash;
+            }
+            if (isExpired(racedByHash, nowMs)) {
+              await this.deleteExpiredById(racedByHash.id, nowMs);
+            }
           }
           continue;
         }
@@ -109,22 +127,56 @@ export class D1Shortener {
 
   async incrementVisited(): Promise<void> {
     await this.db
-      .prepare("UPDATE stats SET value = value + 1 WHERE key = 'visited'")
+      .prepare(
+        "INSERT INTO stats (key, value) VALUES ('visited', 1) ON CONFLICT(key) DO UPDATE SET value = value + 1",
+      )
       .run();
   }
 
+  /**
+   * Reads pre-aggregated counters from the stats table (2 rows read total, avoiding full-table COUNT(*)).
+   */
   async getStats(): Promise<ServiceStats> {
-    const [countRow, visitedRow] = await Promise.all([
-      this.db.prepare("SELECT COUNT(*) AS cnt FROM urls").first<{ cnt: number }>(),
-      this.db
-        .prepare("SELECT value FROM stats WHERE key = 'visited'")
-        .first<{ value: number }>(),
-    ]);
+    const result = await this.db
+      .prepare("SELECT key, value FROM stats WHERE key IN ('shortened', 'visited')")
+      .all<{ key: string; value: number }>();
 
-    return {
-      shortened: Number(countRow?.cnt ?? 0),
-      visited: Number(visitedRow?.value ?? 0),
-    };
+    let shortened = 0;
+    let visited = 0;
+    for (const row of result.results ?? []) {
+      if (row.key === "shortened") shortened = Number(row.value ?? 0);
+      if (row.key === "visited") visited = Number(row.value ?? 0);
+    }
+    return { shortened, visited };
+  }
+
+  private async adjustShortened(delta: number): Promise<void> {
+    if (delta > 0) {
+      await this.db
+        .prepare(
+          "INSERT INTO stats (key, value) VALUES ('shortened', ?) ON CONFLICT(key) DO UPDATE SET value = value + ?",
+        )
+        .bind(delta, delta)
+        .run();
+    } else if (delta < 0) {
+      await this.db
+        .prepare(
+          "UPDATE stats SET value = MAX(0, value + ?) WHERE key = 'shortened'",
+        )
+        .bind(delta)
+        .run();
+    }
+  }
+
+  private async deleteExpiredById(id: number, nowMs: number): Promise<void> {
+    const res = await this.db
+      .prepare("DELETE FROM urls WHERE id = ? AND expire_at IS NOT NULL AND expire_at <= ?")
+      .bind(id, nowMs)
+      .run();
+    const changes = Number((res.meta as { changes?: number } | undefined)?.changes ?? 0);
+    if (changes > 0) {
+      await this.adjustShortened(-changes);
+    }
   }
 
   private async nextSeq(): Promise<number> {

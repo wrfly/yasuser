@@ -19,4 +19,5 @@ CREATE TABLE IF NOT EXISTS stats (
 );
 
 INSERT OR IGNORE INTO stats (key, value) VALUES ('seq', 100);
+INSERT OR IGNORE INTO stats (key, value) VALUES ('shortened', 0);
 INSERT OR IGNORE INTO stats (key, value) VALUES ('visited', 0);

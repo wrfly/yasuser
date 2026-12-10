@@ -1,27 +1,101 @@
 import { D1Shortener } from "./db";
 import {
   getPublicDomain,
-  getSelfHost,
+  getSelfHosts,
   isExpired,
   parseShortOptions,
+  RESERVED_PATHS,
+  VALID_LOOKUP_CODE_RE,
   validateURL,
 } from "./shortener";
 import { renderIndexPage, renderInterstitialPage } from "./templates";
-import { Env, HttpError, URLRecord } from "./types";
+import { Env, HttpError, ServiceStats, URLRecord } from "./types";
 
 const BING_DAILY_URL =
   "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=zh-CN";
+const MAX_POST_BODY_BYTES = 4096;
 
 const CLI_UA_RE = /(curl|wget|httpie|python-requests|go-http-client)/i;
+
+const HTML_SECURITY_HEADERS: Record<string, string> = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+};
 
 function isCliClient(request: Request): boolean {
   const ua = request.headers.get("user-agent") ?? "";
   return CLI_UA_RE.test(ua);
 }
 
-async function getBingDailyImage(ctx?: ExecutionContext): Promise<string> {
-  const cacheKey = new Request("https://yasuser.internal/cache/bing-daily");
-  const cache = typeof caches !== "undefined" ? caches.default : undefined;
+function getDefaultCache(): Cache | undefined {
+  return typeof caches !== "undefined" ? caches.default : undefined;
+}
+
+/**
+ * Builds an Edge Cache key scoped to the active zone/request origin so caches.default
+ * actually caches entries on Cloudflare custom domains.
+ */
+function buildZoneCacheKey(requestUrl: string, cachePath: string): Request {
+  const keyUrl = new URL(cachePath, requestUrl);
+  return new Request(keyUrl.toString(), { method: "GET" });
+}
+
+function maybeStripBodyForHead(response: Response, method: string): Response {
+  if (method !== "HEAD") return response;
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+async function readLimitedText(request: Request, maxBytes: number): Promise<string> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsedLen = Number(contentLength);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new HttpError(413, "request body too large");
+    }
+  }
+
+  if (!request.body) {
+    return "";
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new HttpError(413, "request body too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+async function getBingDailyImage(requestUrl: string, ctx?: ExecutionContext): Promise<string> {
+  const cacheKey = buildZoneCacheKey(requestUrl, "/__cache/bing-daily");
+  const cache = getDefaultCache();
 
   if (cache) {
     const cached = await cache.match(cacheKey);
@@ -30,12 +104,14 @@ async function getBingDailyImage(ctx?: ExecutionContext): Promise<string> {
     }
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
   try {
-    const resp = await fetch(BING_DAILY_URL);
+    const resp = await fetch(BING_DAILY_URL, { signal: controller.signal });
     if (!resp.ok) return "";
     const data = (await resp.json()) as { images?: Array<{ url?: string }> };
     const urlPath = data.images?.[0]?.url;
-    if (!urlPath) return "";
+    if (!urlPath || !urlPath.startsWith("/")) return "";
     const fullUrl = `https://www.bing.com${urlPath}`;
 
     if (cache) {
@@ -51,16 +127,51 @@ async function getBingDailyImage(ctx?: ExecutionContext): Promise<string> {
     return fullUrl;
   } catch {
     return "";
+  } finally {
+    clearTimeout(timer);
   }
 }
 
+async function getStatsWithEdgeCache(
+  requestUrl: string,
+  shortener: D1Shortener,
+  ctx?: ExecutionContext,
+): Promise<ServiceStats> {
+  const cacheKey = buildZoneCacheKey(requestUrl, "/__cache/stats");
+  const cache = getDefaultCache();
+
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return (await cached.json()) as ServiceStats;
+    }
+  }
+
+  const stats = await shortener.getStats();
+  if (cache) {
+    const toCache = new Response(JSON.stringify(stats), {
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "public, max-age=30",
+      },
+    });
+    if (ctx) {
+      ctx.waitUntil(cache.put(cacheKey, toCache));
+    } else {
+      await cache.put(cacheKey, toCache);
+    }
+  }
+  return stats;
+}
+
 async function lookupWithEdgeCache(
+  requestUrl: string,
   short: string,
   shortener: D1Shortener,
   ctx?: ExecutionContext,
 ): Promise<URLRecord | null> {
-  const cacheKey = new Request(`https://yasuser.internal/cache/short/${encodeURIComponent(short)}`);
-  const cache = typeof caches !== "undefined" ? caches.default : undefined;
+  const cacheKey = buildZoneCacheKey(requestUrl, `/__cache/short/${encodeURIComponent(short)}`);
+  const cache = getDefaultCache();
 
   if (cache) {
     const cached = await cache.match(cacheKey);
@@ -69,7 +180,6 @@ async function lookupWithEdgeCache(
       if (!isExpired(record)) {
         return record;
       }
-      // Expired cached entry: evict and fall through to D1 in case it was reclaimed.
       if (ctx) {
         ctx.waitUntil(cache.delete(cacheKey));
       } else {
@@ -107,6 +217,13 @@ async function lookupWithEdgeCache(
   return record;
 }
 
+function parseRedirectDelaySeconds(raw?: string): number {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed === "") return 3;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : 3;
+}
+
 export async function handleRequest(
   request: Request,
   env: Env,
@@ -114,50 +231,74 @@ export async function handleRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
+  const method = request.method;
+  const isRead = method === "GET" || method === "HEAD";
   const domain = getPublicDomain(env, request.url);
-  const selfHost = getSelfHost(env, request.url);
+  const selfHosts = getSelfHosts(env, request.url);
   const shortener = new D1Shortener(env.DB);
 
   try {
+    // Never expose internal cache key prefix to external requests
+    if (path === "/__cache" || path.startsWith("/__cache/")) {
+      return maybeStripBodyForHead(new Response("not found\n", { status: 404 }), method);
+    }
+
     // Health check
-    if (request.method === "GET" && path === "/health") {
-      return new Response("ok\n", { status: 200 });
+    if (isRead && path === "/health") {
+      return maybeStripBodyForHead(new Response("ok\n", { status: 200 }), method);
     }
 
-    // Monetag Service Worker (/sw.js) for site verification & push notifications
-    if (request.method === "GET" && path === "/sw.js") {
-      if (env.MONETAG_SW_JS && env.MONETAG_SW_JS.trim() !== "") {
-        return new Response(env.MONETAG_SW_JS, {
-          status: 200,
-          headers: {
-            "content-type": "application/javascript; charset=utf-8",
-            "service-worker-allowed": "/",
-            "cache-control": "public, max-age=3600",
-          },
-        });
-      }
-      return new Response("not found\n", { status: 404 });
-    }
-
-    if (request.method === "GET" && path === "/robots.txt") {
-      return new Response("User-agent: *\nAllow: /$\nDisallow: /\n", {
-        status: 200,
-        headers: { "content-type": "text/plain; charset=utf-8" },
+    // Short-circuit /favicon.ico so browser fallback requests never hit D1
+    if (isRead && path === "/favicon.ico") {
+      return new Response(null, {
+        status: 204,
+        headers: { "cache-control": "public, max-age=86400" },
       });
     }
 
+    // Monetag Service Worker (/sw.js) for site verification & push notifications
+    if (isRead && path === "/sw.js") {
+      if (env.MONETAG_SW_JS && env.MONETAG_SW_JS.trim() !== "") {
+        return maybeStripBodyForHead(
+          new Response(env.MONETAG_SW_JS, {
+            status: 200,
+            headers: {
+              "content-type": "application/javascript; charset=utf-8",
+              "service-worker-allowed": "/",
+              "cache-control": "public, max-age=3600",
+            },
+          }),
+          method,
+        );
+      }
+      return maybeStripBodyForHead(new Response("not found\n", { status: 404 }), method);
+    }
+
+    if (isRead && path === "/robots.txt") {
+      return maybeStripBodyForHead(
+        new Response("User-agent: *\nAllow: /$\nDisallow: /\n", {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+        method,
+      );
+    }
+
     // Index page
-    if (request.method === "GET" && path === "/") {
+    if (isRead && path === "/") {
       if (isCliClient(request)) {
-        return new Response(
-          `curl ${domain} -d "https://longlonglong.com/long/long/long?a=1&b=2"\n`,
-          { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
+        return maybeStripBodyForHead(
+          new Response(
+            `curl ${domain} -d "https://longlonglong.com/long/long/long?a=1&b=2"\n`,
+            { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
+          ),
+          method,
         );
       }
 
       const [stats, bgLink] = await Promise.all([
-        shortener.getStats(),
-        getBingDailyImage(ctx),
+        getStatsWithEdgeCache(request.url, shortener, ctx),
+        getBingDailyImage(request.url, ctx),
       ]);
 
       const html = renderIndexPage({
@@ -169,31 +310,43 @@ export async function handleRequest(
         monetagIndexScript: env.MONETAG_INDEX_SCRIPT,
       });
 
-      return new Response(html, {
-        status: 200,
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
+      return maybeStripBodyForHead(
+        new Response(html, {
+          status: 200,
+          headers: HTML_SECURITY_HEADERS,
+        }),
+        method,
+      );
     }
 
     // Shorten URL
-    if (request.method === "POST" && path === "/") {
-      const rawBody = (await request.text()).trim();
-      await validateURL(rawBody, env, selfHost);
+    if (method === "POST" && path === "/") {
+      if (env.POST_RATE_LIMITER) {
+        const clientIP = request.headers.get("cf-connecting-ip") ?? "unknown";
+        const { success } = await env.POST_RATE_LIMITER.limit({ key: `post:${clientIP}` });
+        if (!success) {
+          throw new HttpError(429, "rate exceeded");
+        }
+      }
+
+      const rawBody = (await readLimitedText(request, MAX_POST_BODY_BYTES)).trim();
+      await validateURL(rawBody, env, selfHosts);
       const opts = parseShortOptions(request.headers);
       const record = await shortener.shorten(rawBody, opts);
 
-      // Invalidate edge cache for this short code in case an expired code was just reclaimed.
-      if (typeof caches !== "undefined" && caches.default) {
-        const cacheKey = new Request(
-          `https://yasuser.internal/cache/short/${encodeURIComponent(record.short)}`,
+      // Invalidate edge cache for this short code and stats in case an expired code was reclaimed.
+      const cache = getDefaultCache();
+      if (cache) {
+        const shortKey = buildZoneCacheKey(
+          request.url,
+          `/__cache/short/${encodeURIComponent(record.short)}`,
         );
+        const statsKey = buildZoneCacheKey(request.url, "/__cache/stats");
+        const evict = Promise.all([cache.delete(shortKey), cache.delete(statsKey)]);
         if (ctx) {
-          ctx.waitUntil(caches.default.delete(cacheKey));
+          ctx.waitUntil(evict);
         } else {
-          await caches.default.delete(cacheKey);
+          await evict;
         }
       }
 
@@ -203,26 +356,38 @@ export async function handleRequest(
       });
     }
 
-    // Restore / redirect short link: GET /:code
-    if (request.method === "GET" && path.length > 1) {
-      const code = decodeURIComponent(path.slice(1));
-      if (!code || code.includes("/")) {
-        return new Response("not found\n", { status: 404 });
+    // Restore / redirect short link: GET/HEAD /:code
+    if (isRead && path.length > 1) {
+      let code: string;
+      try {
+        code = decodeURIComponent(path.slice(1));
+      } catch {
+        return maybeStripBodyForHead(new Response("invalid path encoding\n", { status: 400 }), method);
       }
 
-      const record = await lookupWithEdgeCache(code, shortener, ctx);
+      // Reject reserved paths and scanner probes (e.g. /.env, /wp-login.php) before touching D1
+      if (
+        !code ||
+        code.includes("/") ||
+        RESERVED_PATHS.has(code.toLowerCase()) ||
+        !VALID_LOOKUP_CODE_RE.test(code)
+      ) {
+        return maybeStripBodyForHead(new Response("not found\n", { status: 404 }), method);
+      }
+
+      const record = await lookupWithEdgeCache(request.url, code, shortener, ctx);
       if (!record) {
-        return new Response("not found\n", { status: 404 });
+        return maybeStripBodyForHead(new Response("not found\n", { status: 404 }), method);
       }
       if (isExpired(record)) {
-        return new Response("URL expired\n", { status: 404 });
+        return maybeStripBodyForHead(new Response("URL expired\n", { status: 404 }), method);
       }
 
       // Re-validate stored target URL (skip external HEAD check on read path for speed)
-      await validateURL(record.original, env, selfHost, { checkRedirect: false });
+      await validateURL(record.original, env, selfHosts, { checkRedirect: false });
 
-      // Async visit tracking so redirect latency is unaffected
-      if ((env.TRACK_VISITS ?? "true").toLowerCase() === "true") {
+      // Async visit tracking on GET only (not HEAD) so redirect latency is unaffected
+      if (method === "GET" && (env.TRACK_VISITS ?? "true").toLowerCase() === "true") {
         const trackPromise = shortener.incrementVisited().catch(() => {});
         if (ctx) {
           ctx.waitUntil(trackPromise);
@@ -231,16 +396,14 @@ export async function handleRequest(
         }
       }
 
-      const delaySec = Number(env.REDIRECT_DELAY_SECONDS ?? "3");
+      const delaySec = parseRedirectDelaySeconds(env.REDIRECT_DELAY_SECONDS);
       const interstitialForCli = (env.INTERSTITIAL_FOR_CLI ?? "false").toLowerCase() === "true";
 
       const useInterstitial =
-        Number.isFinite(delaySec) &&
-        delaySec > 0 &&
-        (interstitialForCli || !isCliClient(request));
+        delaySec > 0 && (interstitialForCli || !isCliClient(request));
 
       if (!useInterstitial) {
-        return Response.redirect(record.original, 302);
+        return maybeStripBodyForHead(Response.redirect(record.original, 302), method);
       }
 
       const html = renderInterstitialPage({
@@ -252,25 +415,28 @@ export async function handleRequest(
         monetagAdScript: env.MONETAG_AD_SCRIPT,
       });
 
-      return new Response(html, {
-        status: 200,
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
+      return maybeStripBodyForHead(
+        new Response(html, {
+          status: 200,
+          headers: HTML_SECURITY_HEADERS,
+        }),
+        method,
+      );
     }
 
     return new Response("method not allowed\n", { status: 405 });
   } catch (err) {
     if (err instanceof HttpError) {
-      return new Response(`${err.message}\n`, {
-        status: err.status,
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      return maybeStripBodyForHead(
+        new Response(`${err.message}\n`, {
+          status: err.status,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+        method,
+      );
     }
     console.error("Unhandled worker error:", err);
-    return new Response("internal server error\n", { status: 500 });
+    return maybeStripBodyForHead(new Response("internal server error\n", { status: 500 }), method);
   }
 }
 

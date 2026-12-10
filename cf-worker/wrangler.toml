@@ -17,6 +17,14 @@ migrations_dir = "migrations"
 #   { pattern = "u.kfd.me", custom_domain = true }
 # ]
 
+# (可选) Workers 原生限流绑定，防止 POST / 被恶意刷爆 D1 写额度:
+# 也可直接在 Cloudflare Dashboard -> Security -> WAF -> Rate limiting rules 为 POST / 配置限流
+# [[unsafe.bindings]]
+# name = "POST_RATE_LIMITER"
+# type = "ratelimit"
+# namespace_id = "1001"
+# simple = { limit = 30, period = 60 }
+
 [vars]
 # 对外展示的短链域名 (末尾不带斜杠)
 DOMAIN = "https://u.kfd.me"
@@ -41,7 +49,7 @@ GA_ID = ""
 MONETAG_META_CONTENT = ""
 
 # 2. 中转广告页注入的 Monetag 广告标签 (直接粘贴后台生成的 <script ...></script>，支持 MultiTag / Vignette / In-Page Push / OnClick)
-#    注意：敏感配置或大段脚本也可通过 `npx wrangler secret put MONETAG_AD_SCRIPT` 注入
+#    注意：建议通过 `npx wrangler secret put MONETAG_AD_SCRIPT` 注入，避免提交到 Git
 MONETAG_AD_SCRIPT = ""
 
 # 3. (可选) 首页注入的 Monetag 广告标签 (默认留空，仅在中转页展示广告)
@@ -53,5 +61,5 @@ MONETAG_SW_JS = ""
 # ================= 过滤规则 (逗号分隔) =================
 DOMAIN_WHITELIST = "kfd.me"
 DOMAIN_BLACKLIST = ""
-KEYWORD_WHITELIST = "yasuser"
+KEYWORD_WHITELIST = ""
 KEYWORD_BLACKLIST = ""

@@ -1,5 +1,10 @@
+export interface RateLimiterBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface Env {
   DB: D1Database;
+  POST_RATE_LIMITER?: RateLimiterBinding;
 
   // Core config
   DOMAIN?: string;

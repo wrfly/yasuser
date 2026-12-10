@@ -3,8 +3,11 @@ import { Env, HttpError, ShortOptions } from "./types";
 export const MAX_URL_LENGTH = 2048;
 export const MAX_CUSTOM_LENGTH = 60;
 export const MAX_PASSWORD_LENGTH = 60;
+export const MAX_TTL_MS = 3650 * 86_400_000; // 10 years cap to avoid integer/timestamp overflow
 
 const VALID_CUSTOM_RE = /^[a-zA-Z0-9][a-zA-Z0-9_+-]+$/;
+// Valid lookup code pattern (allows 1-char legacy codes too, rejects dots/slashes/scanner probes like .env or wp-login.php)
+export const VALID_LOOKUP_CODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9_+-]{0,59}$/;
 
 export const RESERVED_PATHS = new Set([
   "sw.js",
@@ -15,6 +18,7 @@ export const RESERVED_PATHS = new Set([
   "ads.txt",
   "health",
   "api",
+  "__cache",
 ]);
 
 const CODE62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -50,7 +54,7 @@ export function encodeSeq(seq: number | bigint): string {
 
 /**
  * Computes canonical SHA-256 hex digest for deduplication.
- * Must match the Go migration tool's hash formula for permanent URLs:
+ * Must match cmd/migrate-d1 hash formula:
  *   sha256(`${original}\0${custom}\0${pass}\0${ttlMs}`)
  */
 export async function hashURL(original: string, opts: ShortOptions): Promise<string> {
@@ -103,6 +107,9 @@ export function parseDurationMs(raw: string): number {
   if (matchedLen !== trimmed.length || totalMs <= 0 || !Number.isFinite(totalMs)) {
     throw new HttpError(400, `invalid duration: ${raw}`);
   }
+  if (totalMs > MAX_TTL_MS) {
+    throw new HttpError(400, "TTL exceeds maximum allowed duration (3650d)");
+  }
   return Math.floor(totalMs);
 }
 
@@ -135,22 +142,35 @@ export function parseShortOptions(headers: Headers): ShortOptions {
   return { custom, ttlMs, pass };
 }
 
+export function normalizeHost(hostname: string): string {
+  return hostname.trim().toLowerCase().replace(/\.+$/, "");
+}
+
 function parseList(csv?: string): Set<string> {
   const set = new Set<string>();
   if (!csv) return set;
   for (const item of csv.split(",")) {
-    const trimmed = item.trim().toLowerCase();
+    const trimmed = normalizeHost(item);
     if (trimmed) set.add(trimmed);
   }
   return set;
 }
 
-export function getSelfHost(env: Env, requestUrl: string): string {
+export function getSelfHosts(env: Env, requestUrl: string): Set<string> {
+  const hosts = new Set<string>();
   try {
-    return new URL(env.DOMAIN || requestUrl).hostname.toLowerCase();
+    hosts.add(normalizeHost(new URL(requestUrl).hostname));
   } catch {
-    return new URL(requestUrl).hostname.toLowerCase();
+    // ignore
   }
+  if (env.DOMAIN) {
+    try {
+      hosts.add(normalizeHost(new URL(env.DOMAIN).hostname));
+    } catch {
+      // ignore
+    }
+  }
+  return hosts;
 }
 
 export function getPublicDomain(env: Env, requestUrl: string): string {
@@ -159,12 +179,69 @@ export function getPublicDomain(env: Env, requestUrl: string): string {
 }
 
 /**
- * Validates URL syntax, length, protocol, same-host loop, and domain/keyword filters.
+ * Checks whether a hostname is a private, loopback, link-local, or unspecified IP/host
+ * to prevent SSRF during outbound HEAD redirect checks.
+ */
+export function isPrivateOrReservedHost(hostname: string): boolean {
+  const host = normalizeHost(hostname);
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    return true;
+  }
+
+  // IPv6 literal (URL.hostname keeps brackets around IPv6 addresses, e.g. "[::1]")
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const ip6 = host.slice(1, -1).toLowerCase();
+    if (
+      ip6 === "::" ||
+      ip6 === "::1" ||
+      ip6.startsWith("fc") ||
+      ip6.startsWith("fd") ||
+      ip6.startsWith("fe8") ||
+      ip6.startsWith("fe9") ||
+      ip6.startsWith("fea") ||
+      ip6.startsWith("feb") ||
+      ip6.startsWith("::ffff:")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // IPv4 literal
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function safeDecodeURIComponent(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * Validates URL syntax, length, protocol, same-host loop, SSRF targets, and domain/keyword filters.
  */
 export async function validateURL(
   rawURL: string,
   env: Env,
-  selfHost: string,
+  selfHosts: Set<string> | string,
   options?: { checkRedirect?: boolean; fetchImpl?: typeof fetch },
 ): Promise<URL> {
   if (!rawURL) {
@@ -185,9 +262,18 @@ export async function validateURL(
     throw new HttpError(400, "invalid scheme, only http and https are supported");
   }
 
-  const host = parsed.hostname.toLowerCase();
-  if (host === selfHost) {
+  if (parsed.username || parsed.password) {
+    throw new HttpError(400, "URLs with embedded credentials are not allowed");
+  }
+
+  const host = normalizeHost(parsed.hostname);
+  const selfSet = typeof selfHosts === "string" ? new Set([normalizeHost(selfHosts)]) : selfHosts;
+  if (selfSet.has(host)) {
     throw new HttpError(400, "cannot shorten URL from the same host");
+  }
+
+  if (isPrivateOrReservedHost(host)) {
+    throw new HttpError(400, "private or loopback host is not allowed");
   }
 
   const domainWhite = parseList(env.DOMAIN_WHITELIST);
@@ -195,24 +281,29 @@ export async function validateURL(
   const kwWhite = parseList(env.KEYWORD_WHITELIST);
   const kwBlack = parseList(env.KEYWORD_BLACKLIST);
 
-  if (domainWhite.has(host)) {
-    return parsed;
-  }
-
-  const lowerPath = parsed.pathname.toLowerCase();
-  for (const kw of kwWhite) {
-    if (lowerPath.includes(kw)) {
-      return parsed;
-    }
-  }
-
+  // Domain blacklist always takes precedence over keyword whitelist.
   if (domainBlack.has(host)) {
     throw new HttpError(400, "bad domain");
   }
 
-  for (const kw of kwBlack) {
-    if (lowerPath.includes(kw)) {
-      throw new HttpError(400, "bad keyword");
+  if (domainWhite.has(host)) {
+    return parsed;
+  }
+
+  const targetText = safeDecodeURIComponent(`${parsed.pathname}${parsed.search}`).toLowerCase();
+  let kwWhitelisted = false;
+  for (const kw of kwWhite) {
+    if (targetText.includes(kw)) {
+      kwWhitelisted = true;
+      break;
+    }
+  }
+
+  if (!kwWhitelisted) {
+    for (const kw of kwBlack) {
+      if (targetText.includes(kw)) {
+        throw new HttpError(400, "bad keyword");
+      }
     }
   }
 
@@ -222,7 +313,7 @@ export async function validateURL(
   if (shouldCheckRedirect) {
     const fetchFn = options?.fetchImpl ?? fetch;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 1500);
     try {
       const resp = await fetchFn(parsed.toString(), {
         method: "HEAD",
@@ -243,6 +334,9 @@ export async function validateURL(
   return parsed;
 }
 
-export function isExpired(record: Pick< { expire_at: number | null }, "expire_at" >, nowMs = Date.now()): boolean {
+export function isExpired(
+  record: Pick<{ expire_at: number | null }, "expire_at">,
+  nowMs = Date.now(),
+): boolean {
   return record.expire_at !== null && record.expire_at <= nowMs;
 }

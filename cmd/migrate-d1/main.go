@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -15,7 +18,10 @@ import (
 	"github.com/boltdb/bolt"
 	"github.com/go-redis/redis"
 	"github.com/wrfly/yasuser/types"
+	"github.com/wrfly/yasuser/utils"
 )
+
+const maxSQLStatementBytes = 64 * 1024 // Keep well below D1's 100 KB single-statement limit
 
 type exportResult struct {
 	URLs    []*types.URL
@@ -29,7 +35,7 @@ func main() {
 	redisURL := flag.String("redis", "redis://localhost:6379", "Redis URL (when -dbtype=redis)")
 	outPath := flag.String("out", "./migrate.sql", "output SQL file path for Cloudflare D1")
 	skipExpired := flag.Bool("skip-expired", true, "skip URLs that are already expired")
-	batchSize := flag.Int("batch-size", 50, "rows per INSERT statement (D1 friendly)")
+	batchSize := flag.Int("batch-size", 50, "max rows per INSERT statement (also capped at 64KB per statement)")
 	flag.Parse()
 
 	var (
@@ -58,7 +64,7 @@ func main() {
 	}
 	defer f.Close()
 
-	exported, skipped, err := writeD1SQL(f, res, *skipExpired, *batchSize, time.Now())
+	exported, skipped, warnings, err := writeD1SQL(f, res, *skipExpired, *batchSize, time.Now())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "write SQL error: %v\n", err)
 		os.Exit(1)
@@ -68,8 +74,19 @@ func main() {
 	fmt.Printf("  Exported URLs: %d (skipped expired/invalid: %d)\n", exported, skipped)
 	fmt.Printf("  Visited count: %d\n", res.Visited)
 	fmt.Printf("  Next seq seed: %d\n", maxInt64(100, res.KeyNums))
+	if warnings > 0 {
+		fmt.Fprintf(os.Stderr, "  Warnings: %d migrated URLs have non-http(s) scheme or exceed 2048 bytes\n", warnings)
+	}
 	fmt.Println("\nImport into Cloudflare D1 with:")
 	fmt.Printf("  cd cf-worker && npx wrangler d1 execute yasuser-db --remote --file=%s\n", *outPath)
+}
+
+func decodeURL(raw []byte) (*types.URL, error) {
+	u := new(types.URL)
+	if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(u); err != nil {
+		return nil, err
+	}
+	return u, nil
 }
 
 func readBoltDB(path string) (*exportResult, error) {
@@ -90,7 +107,11 @@ func readBoltDB(path string) (*exportResult, error) {
 				if len(v) == 0 {
 					return nil
 				}
-				u := new(types.URL).Decode(v)
+				u, err := decodeURL(v)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "warning: skip corrupt bolt entry key=%q: %v\n", string(k), err)
+					return nil
+				}
 				if u.Short == "" {
 					u.Short = string(k)
 				}
@@ -147,6 +168,7 @@ func readRedisDB(redisAddr string) (*exportResult, error) {
 	}
 
 	byShort := make(map[string]*types.URL)
+	fromShortKey := make(map[string]bool)
 	var cursor uint64
 	for {
 		keys, nextCursor, err := cli.Scan(cursor, "*", 500).Result()
@@ -161,19 +183,28 @@ func readRedisDB(redisAddr string) (*exportResult, error) {
 			if err != nil || len(bs) == 0 {
 				continue
 			}
-			u := new(types.URL).Decode(bs)
+			u, err := decodeURL(bs)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: skip corrupt redis entry key=%q: %v\n", key, err)
+				continue
+			}
 			if u.Short == "" || u.Original == "" {
 				continue
 			}
-			// Prefer TTL from Redis if Expire wasn't populated
-			if u.Expire == nil {
+			isAuthoritativeShortKey := key == u.Short
+			// Authoritative short-key entries always win over stale hash-key entries.
+			if !isAuthoritativeShortKey && (fromShortKey[u.Short] || byShort[u.Short] != nil) {
+				continue
+			}
+			if u.Expire == nil || u.Expire.IsZero() {
 				if ttl, err := cli.TTL(key).Result(); err == nil && ttl > 0 {
 					exp := time.Now().Add(ttl)
 					u.Expire = &exp
 				}
 			}
-			if _, exists := byShort[u.Short]; !exists {
-				byShort[u.Short] = u
+			byShort[u.Short] = u
+			if isAuthoritativeShortKey {
+				fromShortKey[u.Short] = true
 			}
 		}
 		cursor = nextCursor
@@ -189,10 +220,25 @@ func readRedisDB(redisAddr string) (*exportResult, error) {
 	return res, nil
 }
 
-// canonicalPermanentHash matches cf-worker/src/shortener.ts hashURL(original, { custom: "", pass: "", ttlMs: 0 }).
-func canonicalPermanentHash(original string) string {
-	sum := sha256.Sum256([]byte(original + "\x00\x00\x000"))
+// isCustomLegacyURL checks whether the original xxHash matches the legacy custom hash formula
+// in utils/hash.go: XXHash(fmt.Sprintf("%s:%s:%s", url, opts.Custom, opts.Pass)).
+func isCustomLegacyURL(u *types.URL) bool {
+	if u.Hash == "" || u.Short == "" {
+		return false
+	}
+	expectedCustomHash := utils.XXHash(fmt.Sprintf("%s:%s:%s", u.Original, u.Short, u.Password))
+	return u.Hash == expectedCustomHash
+}
+
+// canonicalHash matches cf-worker/src/shortener.ts hashURL(original, { custom, pass, ttlMs }).
+func canonicalHash(original, custom, pass string, ttlMs int64) string {
+	input := fmt.Sprintf("%s\x00%s\x00%s\x00%d", original, custom, pass, ttlMs)
+	sum := sha256.Sum256([]byte(input))
 	return hex.EncodeToString(sum[:])
+}
+
+func canonicalPermanentHash(original string) string {
+	return canonicalHash(original, "", "", 0)
 }
 
 func legacyUniqueHash(short, original string) string {
@@ -205,41 +251,57 @@ func sqlQuote(s string) string {
 	return "'" + strings.ReplaceAll(clean, "'", "''") + "'"
 }
 
-func writeD1SQL(w io.Writer, res *exportResult, skipExpired bool, batchSize int, now time.Time) (exported int, skipped int, err error) {
+func isWorkerCompatibleURL(raw string) bool {
+	if len(raw) > 2048 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+func writeD1SQL(w io.Writer, res *exportResult, skipExpired bool, batchSize int, now time.Time) (exported int, skipped int, warnings int, err error) {
 	if batchSize <= 0 {
 		batchSize = 50
 	}
 
-	// Deterministic output ordering
 	urls := make([]*types.URL, len(res.URLs))
 	copy(urls, res.URLs)
+	// Sort non-custom URLs before custom URLs, then by short code for deterministic output.
 	sort.Slice(urls, func(i, j int) bool {
+		ci, cj := isCustomLegacyURL(urls[i]), isCustomLegacyURL(urls[j])
+		if ci != cj {
+			return !ci && cj
+		}
 		return urls[i].Short < urls[j].Short
 	})
 
 	nowMs := now.UnixMilli()
 	// Note: Do NOT include BEGIN TRANSACTION / COMMIT because wrangler d1 execute --remote rejects explicit transactions.
 	if _, err = fmt.Fprintf(w, "-- Generated by yasuser migrate-d1 at %s\n", now.UTC().Format(time.RFC3339)); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	if _, err = fmt.Fprintln(w, "-- Import with: npx wrangler d1 execute yasuser-db --remote --file=./migrate.sql"); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	seenPermanentOriginal := make(map[string]bool)
+	seenHash := make(map[string]bool)
 	seenShort := make(map[string]bool)
+
+	const insertPrefix = "INSERT OR IGNORE INTO urls (short, hash, original, is_custom, expire_at, created_at) VALUES\n  "
 	batch := make([]string, 0, batchSize)
+	batchBytes := len(insertPrefix)
 
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		_, err := fmt.Fprintf(
-			w,
-			"INSERT OR IGNORE INTO urls (short, hash, original, is_custom, expire_at, created_at) VALUES\n  %s;\n",
-			strings.Join(batch, ",\n  "),
-		)
+		_, err := fmt.Fprintf(w, "%s%s;\n", insertPrefix, strings.Join(batch, ",\n  "))
 		batch = batch[:0]
+		batchBytes = len(insertPrefix)
 		return err
 	}
 
@@ -252,67 +314,93 @@ func writeD1SQL(w io.Writer, res *exportResult, skipExpired bool, batchSize int,
 			skipped++
 			continue
 		}
-		if skipExpired && u.Expire != nil && !u.Expire.After(now) {
+
+		hasExpiry := u.Expire != nil && !u.Expire.IsZero()
+		if skipExpired && hasExpiry && !u.Expire.After(now) {
 			skipped++
 			continue
 		}
 		seenShort[u.Short] = true
 
+		if !isWorkerCompatibleURL(u.Original) {
+			warnings++
+		}
+
 		expireSQL := "NULL"
-		if u.Expire != nil && !u.Expire.IsZero() {
+		if hasExpiry {
 			expireSQL = strconv.FormatInt(u.Expire.UnixMilli(), 10)
 		}
 
-		// Assign canonical permanent hash to the first permanent record for each original URL
-		// so future POST / requests in CF Workers deduplicate against migrated links.
-		// Any duplicate original or expiring record gets a guaranteed-unique legacy hash.
+		isCustom := isCustomLegacyURL(u)
+		isCustomInt := 0
+		if isCustom {
+			isCustomInt = 1
+		}
+
 		var hash string
-		if u.Expire == nil && !seenPermanentOriginal[u.Original] {
+		if !hasExpiry && !isCustom && !seenPermanentOriginal[u.Original] {
 			hash = canonicalPermanentHash(u.Original)
 			seenPermanentOriginal[u.Original] = true
+		} else if !hasExpiry && isCustom {
+			candidate := canonicalHash(u.Original, u.Short, u.Password, 0)
+			if !seenHash[candidate] {
+				hash = candidate
+			} else {
+				hash = legacyUniqueHash(u.Short, u.Original)
+			}
 		} else {
 			hash = legacyUniqueHash(u.Short, u.Original)
 		}
+		seenHash[hash] = true
 
 		row := fmt.Sprintf(
-			"(%s, %s, %s, 0, %s, %d)",
+			"(%s, %s, %s, %d, %s, %d)",
 			sqlQuote(u.Short),
 			sqlQuote(hash),
 			sqlQuote(u.Original),
+			isCustomInt,
 			expireSQL,
 			nowMs,
 		)
-		batch = append(batch, row)
-		exported++
 
-		if len(batch) >= batchSize {
+		if len(batch) > 0 && (len(batch) >= batchSize || batchBytes+len(row)+4 > maxSQLStatementBytes) {
 			if err = flush(); err != nil {
-				return exported, skipped, err
+				return exported, skipped, warnings, err
 			}
 		}
+		batch = append(batch, row)
+		batchBytes += len(row) + 4
+		exported++
 	}
 
 	if err = flush(); err != nil {
-		return exported, skipped, err
+		return exported, skipped, warnings, err
 	}
 
 	seqSeed := maxInt64(100, res.KeyNums)
 	if _, err = fmt.Fprintf(
 		w,
-		"UPDATE stats SET value = MAX(value, %d) WHERE key = 'seq';\n",
+		"INSERT INTO stats (key, value) VALUES ('seq', %d) ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value);\n",
 		seqSeed,
 	); err != nil {
-		return exported, skipped, err
+		return exported, skipped, warnings, err
 	}
 	if _, err = fmt.Fprintf(
 		w,
-		"UPDATE stats SET value = MAX(value, %d) WHERE key = 'visited';\n",
+		"INSERT INTO stats (key, value) VALUES ('shortened', %d) ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value);\n",
+		exported,
+	); err != nil {
+		return exported, skipped, warnings, err
+	}
+	if _, err = fmt.Fprintf(
+		w,
+		"INSERT INTO stats (key, value) VALUES ('visited', %d) ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value);\n",
 		maxInt64(0, res.Visited),
 	); err != nil {
-		return exported, skipped, err
+		return exported, skipped, warnings, err
 	}
 
-	return exported, skipped, nil
+	return exported, skipped, warnings, nil
 }
 
 func maxInt64(a, b int64) int64 {
