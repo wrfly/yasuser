@@ -2,6 +2,11 @@ name = "yasuser"
 main = "src/index.ts"
 compatibility_date = "2025-04-01"
 
+# 绑定自定义域名 (可选，也可以在 Cloudflare Dashboard 中绑定)
+# routes = [
+#   { pattern = "u.kfd.me", custom_domain = true }
+# ]
+
 # 1. 创建 D1 数据库:
 #    npx wrangler d1 create yasuser-db
 # 2. 将输出的 database_id 填到下方，并执行迁移:
@@ -11,11 +16,6 @@ binding = "DB"
 database_name = "yasuser-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 migrations_dir = "migrations"
-
-# 绑定自定义域名 (可选，也可以在 Cloudflare Dashboard 中绑定)
-# routes = [
-#   { pattern = "u.kfd.me", custom_domain = true }
-# ]
 
 # (可选) Workers 原生限流绑定，防止 POST / 被恶意刷爆 D1 写额度:
 # 也可直接在 Cloudflare Dashboard -> Security -> WAF -> Rate limiting rules 为 POST / 配置限流
